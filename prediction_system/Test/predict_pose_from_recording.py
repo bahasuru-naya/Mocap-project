@@ -16,6 +16,7 @@ sys.path.insert(0, str(PREDICTION_ROOT / "src"))
 
 from system.prediction_engine import (
     IMU_COLS,
+    MAX_INTERP_GAP,
     POSE_COLS,
     PosePredictor,
     PoseEnsemble,
@@ -212,6 +213,20 @@ def compute_accuracy_metrics(y_true, y_pred, pck_thresholds=(0.05, 0.10)):
     }
 
 
+def _fill_short_gaps_recording(X, max_gap=MAX_INTERP_GAP):
+    """Interpolate interior NaN runs <= max_gap across the continuous recording (matches training)."""
+    X = X.copy()
+    for j in range(X.shape[1]):
+        nan = np.isnan(X[:, j])
+        if not nan.any():
+            continue
+        d = np.diff(np.r_[0, nan.astype(np.int8), 0])
+        for s_, e_ in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+            if (e_ - s_) <= max_gap and s_ > 0 and e_ < len(X):
+                X[s_:e_, j] = np.interp(np.arange(s_, e_), [s_ - 1, e_], [X[s_ - 1, j], X[e_, j]])
+    return X
+
+
 def evaluate_dataset(
     dataset_path,
     predictor,
@@ -221,6 +236,7 @@ def evaluate_dataset(
 ):
     """Run model inference and evaluate accuracy for a single recording CSV."""
     columns, rows, features, missing_values, gt_poses = _read_dataset(dataset_path)
+    features = _fill_short_gaps_recording(features, max_gap=MAX_INTERP_GAP)
 
     window_size = predictor.window_size
     n_rows = len(rows)
@@ -733,8 +749,6 @@ def main():
         )
     except Exception as e:
         parser.error(f"Failed to initialize PosePredictor: {e}")
-    except Exception as e:
-        parser.error(f"Failed to initialize PoseEnsemble: {e}")
 
     print(f"[Accuracy Check] Found {len(csv_files)} recording file(s) to evaluate.")
     print(f"[Accuracy Check] Model window length: {predictor.window_size} frames (50 ms / 20 Hz)\n")
@@ -767,8 +781,6 @@ def main():
     pooled_metrics = None
     if not single_mode:
         pooled_metrics = print_overall_summary(results, pck_thresholds=pck_thresholds)
-    elif len(results) == 1 and not single_mode:
-        pooled_metrics = results[0]["metrics"]
 
     # Export summary CSV if specified
     if args.summary_csv:

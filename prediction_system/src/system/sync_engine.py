@@ -4,7 +4,13 @@ import threading
 import time
 from collections import deque
 
-from common.clock_sync import ClockOffsetEstimator, SAMPLE_INTERVAL_SECONDS
+from common.clock_sync import (
+    CLOCK_OFFSET_PERCENTILE,
+    CLOCK_OBSERVATION_WINDOW,
+    ClockOffsetEstimator,
+    MINIMUM_CLOCK_SAMPLES,
+    SAMPLE_INTERVAL_SECONDS,
+)
 
 
 class SyncEngine(threading.Thread):
@@ -13,6 +19,8 @@ class SyncEngine(threading.Thread):
     def __init__(
         self, ble_data_queue, sync_queue, target_devices,
         frame_interval=SAMPLE_INTERVAL_SECONDS,
+        target_lag=0.025,
+        max_wait=0.08,
     ):
         super().__init__()
         self.ble_data_queue = ble_data_queue
@@ -24,12 +32,18 @@ class SyncEngine(threading.Thread):
         self.clock_sync = ClockOffsetEstimator(target_devices)
         self.clock_offsets = {device: None for device in target_devices}
         self.clock_sync_locked = False
+        self._resync_observations = {
+            device: deque(maxlen=CLOCK_OBSERVATION_WINDOW)
+            for device in target_devices
+        }
+        self._resyncing = set()
         self.imu_buffers = {device: deque(maxlen=300) for device in target_devices}
         self.last_arrival = {device: 0.0 for device in target_devices}
 
         self.max_hold = 0.05
         self.max_interpolation_gap = 0.05
-        self.max_wait = 0.25
+        self.target_lag = float(target_lag)
+        self.max_wait = float(max_wait)
         self.dead_after = 0.3
         self.time_shift = 0.0
 
@@ -49,11 +63,27 @@ class SyncEngine(threading.Thread):
         arrival_time = data.get('arrival_sync_time', data.get('sync_time'))
         if arrival_time is None:
             arrival_time = time.monotonic()
+        prev_sample = self.latest_samples.get(device)
         node_elapsed = self.clock_sync.observe_sample(
             device, data.get('node_time'), arrival_time
         )
         if node_elapsed is None:
             return
+
+        if self.clock_sync_locked and prev_sample is not None:
+            if node_elapsed < prev_sample['node_t'] - 1.0:
+                # Sensor rebooted after initial lock: reset its buffer and re-estimate offset.
+                self.imu_buffers[device].clear()
+                self._resync_observations[device].clear()
+                self._resyncing.add(device)
+            if device in self._resyncing:
+                obs = self._resync_observations[device]
+                obs.append(arrival_time - node_elapsed)
+                sorted_obs = sorted(obs)
+                idx = int((len(sorted_obs) - 1) * CLOCK_OFFSET_PERCENTILE)
+                self.clock_offsets[device] = sorted_obs[idx]
+                if len(obs) >= MINIMUM_CLOCK_SAMPLES:
+                    self._resyncing.discard(device)
 
         sample = dict(data)
         sample['node_t'] = node_elapsed
@@ -190,9 +220,10 @@ class SyncEngine(threading.Thread):
                 time.sleep(0.005)
                 continue
 
-            if self.next_frame_time is None or now - self.next_frame_time > 1.0:
-                self.next_frame_time = now
-            while self.next_frame_time <= now:
+            ready_cutoff = now - self.target_lag
+            if self.next_frame_time is None or ready_cutoff - self.next_frame_time > 1.0:
+                self.next_frame_time = ready_cutoff
+            while self.next_frame_time <= ready_cutoff:
                 self.pending.append(self.next_frame_time)
                 self.next_frame_time += self.frame_interval
 
@@ -223,7 +254,11 @@ class SyncEngine(threading.Thread):
                 self._sync_frame_count = 0
                 self._last_fps_time = now
 
-            time.sleep(0.005)
+            if self.pending:
+                time.sleep(0.002)
+            else:
+                next_wakeup = self.next_frame_time + self.target_lag
+                time.sleep(max(0.001, min(0.002, next_wakeup - time.monotonic())))
 
     def stop(self):
         self.running = False

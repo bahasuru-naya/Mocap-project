@@ -3,6 +3,7 @@ Dashboard — PyQt5 main window with a rotatable 3-D skeleton viewport
 and live sensor-status panel for the realtime motion prediction system.
 """
 
+import math
 import os
 import queue
 import time
@@ -12,11 +13,6 @@ import pandas as pd
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
-
-# Matplotlib 3-D canvas embedded in PyQt5
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.figure import Figure
-from mpl_toolkits.mplot3d import Axes3D  # noqa: F401  (registers 3-D projection)
 
 from system.prediction_engine import IMU_COLS, POSE_COLS
 
@@ -122,139 +118,209 @@ class CalibrationDialog(QDialog):
 
 
 # ====================================================================== #
-#  Matplotlib 3-D skeleton canvas
+#  Fast PyQt5 3-D skeleton canvas (replaces slow Matplotlib Axes3D)
 # ====================================================================== #
-class Skeleton3DCanvas(FigureCanvas):
+class Skeleton3DCanvas(QWidget):
     """
-    A Matplotlib FigureCanvas that renders the 17-joint skeleton in a
-    rotatable / zoomable 3-D viewport.
+    Hardware-friendly QPainter 3-D viewport that renders the 17-joint skeleton
+    in under ~1 ms per frame so 20 Hz live predictions display without lag.
 
     Upright Coordinate Mapping:
       plot_x = coords[:, 0]  (Lateral: Left/Right, MediaPipe X)
       plot_y = coords[:, 2]  (Depth: Front/Back, MediaPipe Z)
       plot_z = coords[:, 1]  (Height: Up/Down, MediaPipe -Y from cv_module)
-
-    This aligns the human body upright along Matplotlib's vertical Z axis.
-    Fixed isotropic spatial bounds (1.8m span on all axes) and set_box_aspect([1, 1, 1])
-    guarantee that bone lengths and body proportions remain 100% physically accurate
-    and never rubber-band or distort during motion. Persistent artist updates avoid
-    calling cla(), eliminating screen flicker and preserving smooth mouse rotation.
     """
 
     def __init__(self, parent=None, width=9, height=7, dpi=100):
-        self.fig = Figure(figsize=(width, height), dpi=dpi, facecolor='#121212')
-        super().__init__(self.fig)
-        self.setParent(parent)
+        super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(420, 360)
 
-        self.ax = self.fig.add_subplot(111, projection='3d', facecolor='#1e1e1e')
-        self._default_elev = 15
-        self._default_azim = -70
-        self._style_axes()
+        self._default_elev = 15.0
+        self._default_azim = -70.0
+        self._elev = self._default_elev
+        self._azim = self._default_azim
+        self._zoom = 1.0
+        self._last_mouse_pos = None
 
         # Fixed isotropic metric viewport (1.8 m span on all 3 axes: X, Y, Z)
         self._span = 0.9
-        self.ax.set_xlim(-self._span, self._span)
-        self.ax.set_ylim(-self._span, self._span)
-        self.ax.set_zlim(-1.05, 0.75)
-        try:
-            self.ax.set_box_aspect([1, 1, 1])
-        except AttributeError:
-            pass
+        self._z_min = -1.05
+        self._z_max = 0.75
+        self._center = np.array([0.0, 0.0, (self._z_min + self._z_max) * 0.5], dtype=np.float64)
 
-        self.ax.view_init(elev=self._default_elev, azim=self._default_azim)
+        self._coords = None
 
-        # Persistent visual artists (initialized empty to avoid cla() re-creation)
-        self._body_scatter = self.ax.scatter(
-            [], [], [], color='#03dac6', s=50, depthshade=True, zorder=5
-        )
-        self._head_scatter = self.ax.scatter(
-            [], [], [], color='#448aff', s=100, depthshade=True, zorder=6
-        )
-        self._bone_lines = [
-            self.ax.plot([], [], [], color='#03dac6', linewidth=2.5, zorder=4)[0]
-            for _ in SKELETON_CONNECTIONS
+        # Pre-computed static wireframe box corners
+        s = self._span
+        z0, z1 = self._z_min, self._z_max
+        self._box_verts = np.array([
+            [-s, -s, z0], [ s, -s, z0], [ s,  s, z0], [-s,  s, z0],
+            [-s, -s, z1], [ s, -s, z1], [ s,  s, z1], [-s,  s, z1],
+        ], dtype=np.float64)
+        self._box_edges = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
         ]
-        self._neck_line = self.ax.plot(
-            [], [], [], color='#448aff', linewidth=3.0, zorder=4
-        )[0]
-
-        # Draw an initial "waiting" message
-        self._waiting_text = self.ax.text(
-            0, 0, 0, "Waiting for data...",
-            color='#777777', fontsize=14, ha='center', zorder=10
-        )
-        self.draw_idle()
-
-    # ------------------------------------------------------------------ #
-    def _style_axes(self):
-        ax = self.ax
-        ax.set_xlabel("X (Lateral, m)", color='#888888', fontsize=9, labelpad=8)
-        ax.set_ylabel("Depth (m)", color='#888888', fontsize=9, labelpad=8)
-        ax.set_zlabel("Height (m)", color='#888888', fontsize=9, labelpad=8)
-
-        # Tick & pane colours
-        for axis_obj in [ax.xaxis, ax.yaxis, ax.zaxis]:
-            axis_obj.set_tick_params(colors='#666666', labelsize=8)
-            axis_obj.pane.fill = False
-            axis_obj.pane.set_edgecolor('#333333')
-
-        ax.grid(True, color='#333333', linewidth=0.5, alpha=0.6)
+        # Floor grid lines on z = z_min
+        grid_lines = []
+        for v in np.linspace(-s, s, 5)[1:-1]:
+            grid_lines.append((np.array([-s, v, z0]), np.array([s, v, z0])))
+            grid_lines.append((np.array([v, -s, z0]), np.array([v, s, z0])))
+        self._floor_grid = grid_lines
 
     def set_view(self, elev, azim):
-        """Set camera perspective without resetting visual artists."""
-        self.ax.view_init(elev=elev, azim=azim)
-        self.draw_idle()
+        """Set camera perspective without resetting skeleton state."""
+        self._elev = max(-89.0, min(89.0, float(elev)))
+        self._azim = float(azim)
+        self.update()
 
     def reset_view(self):
+        self._zoom = 1.0
         self.set_view(self._default_elev, self._default_azim)
 
-    # ------------------------------------------------------------------ #
     def update_skeleton(self, coords):
-        """
-        Update skeleton joint and bone positions with new (17, 3) coordinates.
-        Preserves camera angle and mouse drag state.
-        """
+        """Update skeleton joint and bone positions with new (17, 3) coordinates."""
         if coords is None or len(coords) != 17:
             return
-        coords = np.asarray(coords, dtype=np.float32)
-        if not np.all(np.isfinite(coords)):
+        arr = np.asarray(coords, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            return
+        self._coords = arr.copy()
+        self.update()
+
+    # ------------------------------------------------------------------ #
+    #  Mouse orbit & zoom
+    # ------------------------------------------------------------------ #
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._last_mouse_pos = event.pos()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._last_mouse_pos is not None and (event.buttons() & Qt.LeftButton):
+            delta = event.pos() - self._last_mouse_pos
+            self._last_mouse_pos = event.pos()
+            self._azim -= delta.x() * 0.5
+            self._elev = max(-89.0, min(89.0, self._elev + delta.y() * 0.5))
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._last_mouse_pos = None
+            event.accept()
+
+    def wheelEvent(self, event):
+        steps = event.angleDelta().y() / 120.0
+        if steps:
+            self._zoom = max(0.5, min(3.0, self._zoom * (1.1 ** steps)))
+            self.update()
+        event.accept()
+
+    # ------------------------------------------------------------------ #
+    #  3-D -> 2-D projection & rendering
+    # ------------------------------------------------------------------ #
+    def _camera_basis(self):
+        elev_r = math.radians(self._elev)
+        azim_r = math.radians(self._azim)
+        ce, se = math.cos(elev_r), math.sin(elev_r)
+        ca, sa = math.cos(azim_r), math.sin(azim_r)
+        cam_dir = np.array([ce * ca, ce * sa, se], dtype=np.float64)
+        right = np.array([-sa, ca, 0.0], dtype=np.float64)
+        up = np.cross(cam_dir, right)
+        return right, up, cam_dir
+
+    def _project(self, pts, right, up, cam_dir, cx, cy, scale):
+        rel = pts - self._center
+        sx = rel @ right
+        sy = rel @ up
+        depth = rel @ cam_dir
+        focal = 6.0
+        persp = focal / np.maximum(focal - depth, 0.5)
+        px = cx + sx * persp * scale
+        py = cy - sy * persp * scale
+        return px, py, depth
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+
+        # Outer dark frame + inner 3-D plot background
+        painter.fillRect(0, 0, w, h, QColor('#121212'))
+        margin = 14
+        painter.fillRect(margin, margin, max(1, w - 2 * margin), max(1, h - 2 * margin), QColor('#1e1e1e'))
+
+        cx, cy = w * 0.5, h * 0.5
+        scale = min(w, h) * 0.36 * self._zoom
+        right, up, cam_dir = self._camera_basis()
+
+        # Draw bounding wireframe cube & floor grid
+        bx, by, _ = self._project(self._box_verts, right, up, cam_dir, cx, cy, scale)
+        painter.setPen(QPen(QColor('#333333'), 1.0))
+        for a, b in self._box_edges:
+            painter.drawLine(QPointF(bx[a], by[a]), QPointF(bx[b], by[b]))
+
+        painter.setPen(QPen(QColor('#282828'), 1.0))
+        for p0, p1 in self._floor_grid:
+            gx, gy, _ = self._project(np.vstack([p0, p1]), right, up, cam_dir, cx, cy, scale)
+            painter.drawLine(QPointF(gx[0], gy[0]), QPointF(gx[1], gy[1]))
+
+        # Subtle axis labels along bottom/side cube edges
+        painter.setPen(QColor('#777777'))
+        painter.setFont(QFont('Segoe UI', 8))
+        label_pts = np.array([
+            [0.0, -self._span, self._z_min],
+            [self._span, 0.0, self._z_min],
+            [-self._span, -self._span, (self._z_min + self._z_max) * 0.5],
+        ], dtype=np.float64)
+        lx, ly, _ = self._project(label_pts, right, up, cam_dir, cx, cy, scale)
+        for idx, text in enumerate(("X (Lateral, m)", "Depth (m)", "Height (m)")):
+            painter.drawText(QPointF(lx[idx] - 28, ly[idx] + 14), text)
+
+        if self._coords is None:
+            painter.setPen(QColor('#777777'))
+            painter.setFont(QFont('Segoe UI', 14))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Waiting for data...")
             return
 
-        # Hide initial waiting text if present
-        if self._waiting_text is not None and self._waiting_text.get_visible():
-            self._waiting_text.set_visible(False)
+        # Transform MediaPipe world coords to upright 3-D plot space
+        pts3d = np.column_stack([
+            self._coords[:, 0],
+            self._coords[:, 2],
+            self._coords[:, 1],
+        ]).astype(np.float64)
+        px, py, depth = self._project(pts3d, right, up, cam_dir, cx, cy, scale)
 
-        # Coordinate transformation:
-        # In MediaPipe world coordinates:
-        #   coords[:, 0] = Lateral X (left is positive, right is negative)
-        #   coords[:, 1] = Vertical Y (head is positive, feet are negative)
-        #   coords[:, 2] = Depth Z
-        # In Matplotlib 3D:
-        #   X = Lateral, Y = Depth, Z = Vertical Height
-        px = coords[:, 0]
-        py = coords[:, 2]
-        pz = coords[:, 1]
+        # Neck segment: Head (0) -> Shoulder midpoint (1, 2)
+        sm3d = (pts3d[1] + pts3d[2]) * 0.5
+        sm_x, sm_y, sm_d = self._project(sm3d[None, :], right, up, cam_dir, cx, cy, scale)
 
-        # ---- Body joints (indices 1-16) ---- #
-        self._body_scatter._offsets3d = (px[1:], py[1:], pz[1:])
+        # Depth-sort bones and joints back-to-front
+        draw_items = []
+        for a, b in SKELETON_CONNECTIONS:
+            d = 0.5 * (depth[a] + depth[b])
+            draw_items.append((d, 'line', a, b, '#03dac6', 2.6))
+        draw_items.append((0.5 * (depth[0] + float(sm_d[0])), 'neck', 0, None, '#448aff', 3.0))
+        for j in range(1, 17):
+            draw_items.append((depth[j], 'joint', j, None, '#03dac6', 5.0))
+        draw_items.append((depth[0], 'joint', 0, None, '#448aff', 7.5))
 
-        # ---- Head (index 0) in blue ---- #
-        self._head_scatter._offsets3d = ([px[0]], [py[0]], [pz[0]])
-
-        # ---- Bones ---- #
-        for i, (a, b) in enumerate(SKELETON_CONNECTIONS):
-            self._bone_lines[i].set_data([px[a], px[b]], [py[a], py[b]])
-            self._bone_lines[i].set_3d_properties([pz[a], pz[b]])
-
-        # ---- Head → shoulder midpoint (neck) ---- #
-        sm_x = (coords[1, 0] + coords[2, 0]) / 2.0
-        sm_y = (coords[1, 2] + coords[2, 2]) / 2.0
-        sm_z = (coords[1, 1] + coords[2, 1]) / 2.0
-        self._neck_line.set_data([px[0], sm_x], [py[0], sm_y])
-        self._neck_line.set_3d_properties([pz[0], sm_z])
-
-        self.draw_idle()
+        draw_items.sort(key=lambda item: item[0])
+        for _, kind, a, b, color_hex, size in draw_items:
+            color = QColor(color_hex)
+            if kind == 'line':
+                painter.setPen(QPen(color, size, Qt.SolidLine, Qt.RoundCap))
+                painter.drawLine(QPointF(px[a], py[a]), QPointF(px[b], py[b]))
+            elif kind == 'neck':
+                painter.setPen(QPen(color, size, Qt.SolidLine, Qt.RoundCap))
+                painter.drawLine(QPointF(px[0], py[0]), QPointF(float(sm_x[0]), float(sm_y[0])))
+            else:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(color))
+                painter.drawEllipse(QPointF(px[a], py[a]), size, size)
 
 
 # ====================================================================== #
@@ -277,16 +343,23 @@ class Dashboard(QMainWindow):
         self.prediction_engine = prediction_engine
         self.target_devices = target_devices
         self.device_status = {dev: "disconnected" for dev in target_devices}
+        self._last_sample_token = {dev: None for dev in target_devices}
+        self._data_styled = {dev: False for dev in target_devices}
+        self._last_pred_fps = None
 
         self._init_ui()
 
-        # Polling timer — ~30 FPS
+        # Polling timer — 50 Hz so 20 Hz predictions render without UI lag
         self._timer = QTimer()
         self._timer.timeout.connect(self._poll)
-        self._timer.start(33)
+        self._timer.start(20)
 
         self._sync_frames = 0
         self._last_fps_time = QDateTime.currentMSecsSinceEpoch()
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------ #
     #  UI construction
@@ -601,18 +674,26 @@ class Dashboard(QMainWindow):
     def _update_sensor_readouts(self):
         for dev in self.target_devices:
             sample = self.sync_engine.latest_samples.get(dev)
-            if sample is not None:
-                text = (
-                    f"A: {sample['ax']:>6.2f}, {sample['ay']:>6.2f}, "
-                    f"{sample['az']:>6.2f}\n"
-                    f"G: {sample['gx']:>6.2f}, {sample['gy']:>6.2f}, "
-                    f"{sample['gz']:>6.2f}"
-                )
-                self.status_labels[dev]['data'].setText(text)
-                self.status_labels[dev]['data'].setStyleSheet(
+            if sample is None:
+                continue
+            token = (sample.get('arrival_sync_time'), sample.get('node_time'))
+            if token == self._last_sample_token[dev]:
+                continue
+            self._last_sample_token[dev] = token
+            text = (
+                f"A: {sample['ax']:>6.2f}, {sample['ay']:>6.2f}, "
+                f"{sample['az']:>6.2f}\n"
+                f"G: {sample['gx']:>6.2f}, {sample['gy']:>6.2f}, "
+                f"{sample['gz']:>6.2f}"
+            )
+            lbl = self.status_labels[dev]['data']
+            lbl.setText(text)
+            if not self._data_styled[dev]:
+                lbl.setStyleSheet(
                     "font-size: 13px; font-family: 'Consolas', monospace; "
                     "color: #03dac6;"
                 )
+                self._data_styled[dev] = True
 
     # ---- 3-D skeleton ---- #
     def _update_skeleton(self):
@@ -637,4 +718,6 @@ class Dashboard(QMainWindow):
 
         # Prediction FPS from the engine
         pred_fps = self.prediction_engine.inference_fps
-        self.pred_fps_label.setText(f"Prediction FPS: {pred_fps}")
+        if pred_fps != self._last_pred_fps:
+            self._last_pred_fps = pred_fps
+            self.pred_fps_label.setText(f"Prediction FPS: {pred_fps}")

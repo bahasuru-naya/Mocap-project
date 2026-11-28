@@ -43,15 +43,20 @@ IMU_COLS = [f"{dev}_{feat}" for dev in TARGET_DEVICES for feat in IMU_FEATURES]
 POSE_COLS = [f"cv_{i}_{axis}" for i in range(17) for axis in ('x', 'y', 'z')]
 
 
-# ---------------------------------------------------------------------- #
-def fill_missing(X, fallback=None):
-    """
-    Fill NaN / inf gaps in a (window, features) array, column by column.
+MAX_INTERP_GAP = 5
 
-    - partial gaps: linear interpolation over the row index (leading/trailing gaps take the
-      nearest valid value), same as the training pipeline's interpolate(method="linear")
-    - column with no valid value at all: `fallback[j]` (the training mean of that column, so the
-      standardised value is 0); if no fallback is available, 0.0.
+
+# ---------------------------------------------------------------------- #
+def fill_missing(X, fallback=None, max_gap=MAX_INTERP_GAP):
+    """
+    Fill NaN / inf gaps in a (window, features) array, column by column,
+    matching the training pipeline (`fill_short_gaps` + `scale_imu` mean fallback).
+
+    - interior gaps of length <= max_gap bounded by valid samples on both sides:
+      linear interpolation over the row index
+    - longer runs, unbracketed leading/trailing gaps, or all-NaN columns:
+      `fallback[j]` (the training mean of that column, so the standardised value is 0);
+      if no fallback is available, 0.0.
     """
     X = np.array(X, dtype="float32", copy=True)
     X[~np.isfinite(X)] = np.nan
@@ -59,13 +64,22 @@ def fill_missing(X, fallback=None):
     if not nan_mask.any():
         return X
 
-    idx = np.arange(X.shape[0])
+    n_rows = X.shape[0]
     for j in np.where(nan_mask.any(axis=0))[0]:
         bad = nan_mask[:, j]
+        fill_val = 0.0 if fallback is None else float(fallback[j])
         if bad.all():
-            X[:, j] = 0.0 if fallback is None else float(fallback[j])
-        else:
-            X[bad, j] = np.interp(idx[bad], idx[~bad], X[~bad, j])
+            X[:, j] = fill_val
+            continue
+
+        d = np.diff(np.r_[0, bad.astype(np.int8), 0])
+        for s_, e_ in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+            if (e_ - s_) <= max_gap and s_ > 0 and e_ < n_rows:
+                X[s_:e_, j] = np.interp(
+                    np.arange(s_, e_), [s_ - 1, e_], [X[s_ - 1, j], X[e_, j]]
+                )
+            else:
+                X[s_:e_, j] = fill_val
     return X
 
 
@@ -83,6 +97,8 @@ class PosePredictor:
     def __init__(self, model_path, prefer_gpu=False, warn_z=8.0, **kwargs):
         # Support list or single path for backwards compatibility
         if isinstance(model_path, (list, tuple)):
+            if not model_path:
+                raise ValueError("model_path sequence cannot be empty")
             found = [p for p in model_path if "with_scalers" in os.path.basename(str(p))]
             model_path = found[0] if found else model_path[0]
 
@@ -294,32 +310,33 @@ class PredictionEngine(threading.Thread):
     # ------------------------------------------------------------------ #
     def run(self):
         while self.running:
-            frames_consumed = 0
+            try:
+                frame = self.sync_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
 
-            with self._prediction_lock:
-                generation = self._prediction_generation
-                if self.prediction_enabled:
-                    while True:
-                        try:
-                            frame = self.sync_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        self.window.append(self._frame_to_row(frame))
-                        frames_consumed += 1
-                else:
-                    self._drain_queue(self.sync_queue)
-                    self.window.clear()
+            batch = [frame]
+            while True:
+                try:
+                    batch.append(self.sync_queue.get_nowait())
+                except queue.Empty:
+                    break
 
-                inference_window = (
-                    list(self.window)
-                    if frames_consumed > 0 and len(self.window) == self.window_size
-                    else None
-                )
+            for item in batch:
+                with self._prediction_lock:
+                    generation = self._prediction_generation
+                    if not self.prediction_enabled:
+                        self.window.clear()
+                        continue
+                    self.window.append(self._frame_to_row(item))
+                    inference_window = (
+                        list(self.window)
+                        if len(self.window) == self.window_size
+                        else None
+                    )
 
-            if inference_window is not None:
-                self._run_inference(generation, inference_window)
-
-            time.sleep(0.005)
+                if inference_window is not None:
+                    self._run_inference(generation, inference_window)
 
     @staticmethod
     def _drain_queue(target_queue):
@@ -336,6 +353,11 @@ class PredictionEngine(threading.Thread):
             self.window.clear()
             self._smoothed = None
             self._prediction_generation += 1
+            self.inference_fps = 0
+            self.inference_ms = 0.0
+            self._frame_count = 0
+            self._ms_accum = 0.0
+            self._last_fps_time = time.time()
             self.prediction_enabled = True
 
     def stop_prediction(self):

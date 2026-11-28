@@ -1,6 +1,7 @@
 # Realtime Motion Prediction System dependencies
-# Self-contained ONNX inference: No scalers, no scikit-learn, no TensorFlow. Only onnxruntime and numpy:
+# Self-contained ONNX inference: No scalers, no scikit-learn, no TensorFlow. Only onnxruntime, onnx, and numpy:
 onnxruntime>=1.19.0
+onnx>=1.16.0
 numpy
 pandas
 bleak
