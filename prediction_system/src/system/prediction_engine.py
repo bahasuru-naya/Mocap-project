@@ -11,8 +11,10 @@ embedded scaler statistics for missing-sensor filling and out-of-range diagnosti
 
 """
 
+import json
 import os
 import queue
+import socket
 import threading
 import time
 from collections import deque
@@ -266,7 +268,8 @@ class PredictionEngine(threading.Thread):
 
     def __init__(self, sync_queue, pose_queue, model_path=None,
                  imu_scaler_path=None, pose_scaler_path=None, prefer_gpu=False,
-                 smoothing_alpha=0.0, **kwargs):
+                 smoothing_alpha=0.0, blender_host="127.0.0.1",
+                 blender_port=5052, **kwargs):
         super().__init__()
         self.sync_queue = sync_queue
         self.pose_queue = pose_queue
@@ -275,6 +278,12 @@ class PredictionEngine(threading.Thread):
         self.prediction_enabled = False
         self._prediction_lock = threading.Lock()
         self._prediction_generation = 0
+
+        # Non-blocking UDP streaming to Blender (20 Hz, fired per inferred frame)
+        self._blender_enabled = threading.Event()
+        self._blender_addr = (str(blender_host), int(blender_port))
+        self._blender_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._blender_sock.setblocking(False)
 
         # 0 = no smoothing; 0.3-0.6 = light EMA smoothing of the output pose
         self.smoothing_alpha = float(smoothing_alpha)
@@ -377,6 +386,24 @@ class PredictionEngine(threading.Thread):
         with self._prediction_lock:
             return self.prediction_enabled
 
+    def set_blender_streaming(self, enabled):
+        if enabled:
+            self._blender_enabled.set()
+        else:
+            self._blender_enabled.clear()
+
+    def is_blender_streaming(self):
+        return self._blender_enabled.is_set()
+
+    def _send_to_blender(self, coords):
+        if not self._blender_enabled.is_set() or self._blender_sock is None:
+            return
+        try:
+            payload = json.dumps(coords.tolist()).encode("utf-8")
+            self._blender_sock.sendto(payload, self._blender_addr)
+        except OSError:
+            pass
+
     # ------------------------------------------------------------------ #
     @staticmethod
     def _frame_to_row(frame):
@@ -429,6 +456,7 @@ class PredictionEngine(threading.Thread):
                     except queue.Empty:
                         pass
                 self.pose_queue.put({'coords': coords, 'timestamp': time.time()})
+                self._send_to_blender(coords)
 
                 self._frame_count += 1
                 self._ms_accum += (time.perf_counter() - t0) * 1000.0
@@ -446,3 +474,9 @@ class PredictionEngine(threading.Thread):
     # ------------------------------------------------------------------ #
     def stop(self):
         self.running = False
+        if self._blender_sock is not None:
+            try:
+                self._blender_sock.close()
+            except OSError:
+                pass
+            self._blender_sock = None

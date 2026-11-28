@@ -444,6 +444,24 @@ class Dashboard(QMainWindow):
         cam_bar.addWidget(btn_reset)
 
         cam_bar.addStretch()
+
+        self.blender_checkbox = QCheckBox("Send Data to Blender")
+        self.blender_checkbox.setStyleSheet("""
+            QCheckBox {
+                color: #e0e0e0; font-weight: bold; font-size: 13px; spacing: 6px;
+            }
+            QCheckBox::indicator {
+                width: 18px; height: 18px; border-radius: 4px;
+                border: 1px solid #bb86fc; background-color: #2c2c2c;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #03dac6; border-color: #03dac6;
+            }
+        """)
+        self.blender_checkbox.setChecked(self.prediction_engine.is_blender_streaming())
+        self.blender_checkbox.toggled.connect(self._toggle_blender_streaming)
+        cam_bar.addWidget(self.blender_checkbox)
+
         left_panel.addLayout(cam_bar)
         left_panel.addWidget(self.canvas, stretch=1)
 
@@ -586,6 +604,9 @@ class Dashboard(QMainWindow):
 
     def _calibrate_single(self, device):
         self.ble_cmd_queue.put({'device': device, 'action': 'calibrate'})
+
+    def _toggle_blender_streaming(self, enabled):
+        self.prediction_engine.set_blender_streaming(enabled)
 
     def _toggle_prediction(self):
         if self.prediction_engine.is_prediction_enabled():
